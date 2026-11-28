@@ -1,452 +1,567 @@
-"""The desktop window owns UI state. LANLink owns sockets and persistence."""
+"""Tkinter hiển thị sự kiện do các luồng mạng đưa vào hàng đợi."""
 
+import logging
+import os
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime
 from pathlib import Path
+from queue import Empty, Queue
+from threading import Thread
+import tkinter as tk
+from tkinter import filedialog, simpledialog, ttk
 
-from PySide6.QtCore import QSize, Qt, QTimer, Slot
-from PySide6.QtGui import QKeySequence, QShortcut
-from PySide6.QtWidgets import (
-    QDialog, QFileDialog, QFrame, QHBoxLayout, QListWidget, QListWidgetItem, QMainWindow, QMessageBox, QPushButton,
-    QSplitter, QVBoxLayout, QWidget,
-)
+from backend.app_errors import LanError
+from backend.file_transfers import percent
+from .labels import CONNECTION, ERRORS, PRESENCE, TRANSFER
 
-from .appearance import CONNECTION, PRESENCE, avatar, error_text, label
-from .chat_panel import ChatPanel
-from .settings_dialog import SettingsDialog
-from .signals import Actions
-from .transfer_panel import TransferPanel
+BACKGROUND = "#111111"
+CHAT = "#0d0d0d"
+SURFACE = "#1d1d1d"
+TEXT = "#eeeeee"
+MUTED = "#b3b3b3"
+LINE = "#303030"
+ACTIVE = "#333333"
+FONT = ("Segoe UI", 10)
+PAGE = 100
 
-HISTORY_PAGE = 250
+
+class NetworkEvents:
+    def __init__(self):
+        self.queue = Queue()
+
+    def emit(self, kind, **payload):
+        self.queue.put((kind, payload))
 
 
-class MainWindow(QMainWindow):
-    def __init__(self, service, signals, parameters, save_parameters):
-        super().__init__()
+class MainWindow:
+    def __init__(self, root, service, events):
+        self.root = root
         self.service = service
-        self.actions = Actions(signals)
-        self.parameters = parameters
-        self.save_parameters = save_parameters
+        self.events = events
+        self.worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="lanlink-ui")
         self.profile = service.profile()
-        self.network = {"interfaces": [], "running": False}
         self.peers = {}
         self.conversations = {}
         self.connections = {}
+        self.transfers = {}
+        self.messages = {}
         self.drafts = {}
+        self.pending = set()
         self.read_through = {}
         self.selected = ""
-        self.pending_send = set()
-        self.ready_to_close = False
-
-        self.setWindowTitle("LANLink Desktop")
-        self.resize(860, 640)
-        self.setMinimumSize(580, 460)
+        self.refresh_job = None
+        self.history_request = None
+        self.closing = False
         self.build()
-        self.show_profile()
-        self.update_lists()
-        self.update_selected()
-
-        self.summary_timer = QTimer(self, interval=50, singleShot=True)
-        self.summary_timer.timeout.connect(self.refresh_conversations)
-        signals.received.connect(self.on_event, Qt.ConnectionType.QueuedConnection)
-        self.actions.run(service.start_network)
+        root.protocol("WM_DELETE_WINDOW", self.close)
+        root.after(25, self.poll_events)
+        self.submit(service.start_network)
         self.refresh_conversations()
-        self.actions.run(service.store.transfers, finished="transfers_loaded")
+        self.submit(service.store.transfers, done=self.load_transfers)
 
     def build(self):
-        outer = QWidget()
-        layout = QVBoxLayout(outer)
-        layout.setContentsMargins(0, 0, 0, 0)
-        layout.setSpacing(0)
-        header = QFrame()
-        header.setObjectName("mainHeader")
-        row = QHBoxLayout(header)
-        row.setContentsMargins(20, 10, 20, 10)
-        row.addWidget(label("LANLink", "wordmark"))
-        self.profile_name = label("", "muted")
-        row.addWidget(self.profile_name, 1)
-        self.network_label = label("Đang khởi động…", "muted")
-        row.addWidget(self.network_label)
-        settings = QPushButton("Cài đặt")
-        settings.clicked.connect(self.request_settings)
-        row.addWidget(settings)
-        layout.addWidget(header)
+        root = self.root
+        root.title("LANLink Desktop • Tkinter")
+        root.geometry("900x640")
+        root.minsize(620, 460)
+        root.configure(bg=BACKGROUND)
+        root.option_add("*Font", FONT)
+        style = ttk.Style(root)
+        style.theme_use("clam")
+        style.configure(".", background=BACKGROUND, foreground=TEXT, font=FONT)
+        style.configure("TButton", background=SURFACE, foreground=TEXT, bordercolor=LINE,
+                        lightcolor=LINE, darkcolor=LINE, focuscolor="#777777", padding=(10, 6))
+        style.map("TButton", background=[("active", ACTIVE)], foreground=[("disabled", "#777777")])
+        style.layout("Chat.Vertical.TScrollbar", [
+            ("Vertical.Scrollbar.trough", {"sticky": "ns", "children": [
+                ("Vertical.Scrollbar.thumb", {"sticky": "nswe"}),
+            ]}),
+        ])
+        style.configure("Chat.Vertical.TScrollbar", background=ACTIVE, troughcolor=CHAT, bordercolor=LINE,
+                        lightcolor=ACTIVE, darkcolor=ACTIVE, arrowcolor=MUTED, gripcount=0)
+        style.map("Chat.Vertical.TScrollbar", background=[("disabled", CHAT), ("active", "#505050")])
+        style.configure("Treeview", background=SURFACE, fieldbackground=SURFACE, foreground=TEXT,
+                        borderwidth=0, relief="flat", lightcolor=LINE, darkcolor=LINE, bordercolor=LINE,
+                        rowheight=28)
+        style.configure("Treeview.Heading", background=BACKGROUND, foreground=MUTED, relief="flat")
+        style.map("Treeview", background=[("selected", ACTIVE)], foreground=[("selected", TEXT)])
 
-        self.chat = ChatPanel()
-        self.details = TransferPanel(self.service.config.downloads)
-        self.details.setObjectName("peerDetails")
-        self.details.setMinimumHeight(150)
-        self.splitter = QSplitter(Qt.Orientation.Horizontal)
-        self.chat.setMinimumWidth(325)
-        self.splitter.addWidget(self.build_device_column())
-        self.splitter.addWidget(self.chat)
-        self.splitter.setChildrenCollapsible(False)
-        self.splitter.setStretchFactor(1, 1)
-        self.splitter.setSizes([240, 620])
-        self.details.hide()
-        layout.addWidget(self.splitter, 1)
+        top = ttk.Frame(root, padding=(18, 12))
+        top.pack(fill="x")
+        ttk.Label(top, text="LANLink", font=("Segoe UI", 14, "bold")).pack(side="left")
+        self.local_status = ttk.Label(top, foreground=MUTED)
+        self.local_status.pack(side="left", padx=12)
+        ttk.Button(top, text="Đổi tên", command=self.rename).pack(side="right")
+        self.network_label = ttk.Label(top, text="Đang khởi động…", foreground=MUTED)
+        self.network_label.pack(side="right", padx=12)
+        self.show_profile()
+        self.rule(root)
 
-        self.notice_label = label("", "notice", True)
-        self.notice_label.setMinimumHeight(28)
-        self.notice_label.hide()
-        layout.addWidget(self.notice_label)
-        self.notice_timer = QTimer(self, interval=5500, singleShot=True)
-        self.notice_timer.timeout.connect(self.notice_label.hide)
-        self.setCentralWidget(outer)
+        self.notice = ttk.Label(root, text="Enter gửi tin · Shift+Enter xuống dòng", foreground=MUTED,
+                                padding=(16, 6))
+        self.notice.pack(side="bottom", fill="x")
+        body = ttk.Frame(root)
+        body.pack(fill="both", expand=True)
+        side = ttk.Frame(body, padding=(14, 14))
+        side.pack(side="left", fill="y")
+        ttk.Label(side, text="Thiết bị trong LAN", font=("Segoe UI", 11, "bold")).pack(anchor="w")
+        self.devices = ttk.Treeview(side, columns=("peer", "status"), show="headings", height=8,
+                                   selectmode="browse")
+        self.devices.heading("peer", text="Thiết bị")
+        self.devices.heading("status", text="Trạng thái")
+        self.devices.column("peer", width=104, stretch=False)
+        self.devices.column("status", width=114, stretch=False)
+        self.devices.bind("<<TreeviewSelect>>", self.choose_device)
+        self.device_hint = ttk.Label(side, text="Chưa thấy thiết bị nào.", foreground=MUTED)
+        self.device_hint.pack(side="bottom", anchor="w", pady=(6, 0))
+        self.devices.pack(fill="both", expand=True, pady=(8, 0))
 
-        self.chat.send_requested.connect(self.send_message)
-        self.chat.attachment_requested.connect(self.send_file)
-        self.chat.bottom_reached.connect(self.mark_read)
-        self.chat.details_requested.connect(self.toggle_details)
-        self.chat.older_requested.connect(self.load_older)
-        self.device_list.itemClicked.connect(self.choose_device)
-        self.device_list.itemActivated.connect(self.choose_device)
-        self.details.connect_button.clicked.connect(self.toggle_connection)
-        self.details.notice.connect(self.notice)
-        QShortcut(QKeySequence("Ctrl+K"), self, activated=self.device_list.setFocus)
-        QShortcut(QKeySequence("Ctrl+O"), self, activated=self.send_file)
-        QShortcut(QKeySequence("F1"), self, activated=self.show_help)
+        self.file_panel = ttk.Frame(side)
+        ttk.Label(self.file_panel, text="Tệp đã gửi và nhận", font=("Segoe UI", 10, "bold")).pack(anchor="w")
+        self.files = ttk.Treeview(self.file_panel, columns=("file", "progress"), show="headings",
+                                 height=3, selectmode="browse")
+        self.files.heading("file", text="Tệp")
+        self.files.heading("progress", text="Tiến độ")
+        self.files.column("file", width=142, stretch=False)
+        self.files.column("progress", width=76, stretch=False, anchor="e")
+        self.files.pack(fill="x", pady=(6, 3))
+        self.files.bind("<Double-1>", self.open_file)
+        ttk.Button(self.file_panel, text="Mở tệp đã nhận", command=self.open_file).pack(fill="x")
+        tk.Frame(body, bg=LINE, width=1).pack(side="left", fill="y")
 
-    def show_profile(self):
-        self.profile_name.setText(f'{self.profile["name"]} · {PRESENCE[self.profile["status"]]}')
+        chat = ttk.Frame(body)
+        chat.pack(side="left", fill="both", expand=True)
+        header = ttk.Frame(chat, padding=(16, 10))
+        header.pack(fill="x")
+        self.files_button = ttk.Button(header, text="Tệp", command=self.toggle_files)
+        self.files_button.pack(side="right")
+        self.connection_button = ttk.Button(header, text="Kết nối", command=self.toggle_connection)
+        self.connection_button.pack(side="right", padx=7)
+        self.title = ttk.Label(header, text="Tin nhắn", font=("Segoe UI", 11, "bold"))
+        self.title.pack(anchor="w")
+        self.connection = ttk.Label(header, text="Chọn thiết bị ở bên trái", foreground=MUTED)
+        self.connection.pack(anchor="w", pady=(3, 0))
+        self.rule(chat)
 
-    def build_device_column(self):
-        panel = QFrame()
-        panel.setMinimumWidth(220)
-        column = QVBoxLayout(panel)
-        column.setContentsMargins(0, 0, 0, 0)
-        column.setSpacing(0)
-        devices = QVBoxLayout()
-        devices.setContentsMargins(14, 14, 14, 8)
-        devices.setSpacing(8)
-        devices.addWidget(label("Thiết bị trong LAN", "section"))
-        self.devices_empty = label("Chưa thấy thiết bị nào.", "muted", True)
-        devices.addWidget(self.devices_empty)
-        self.device_list = QListWidget()
-        self.device_list.setObjectName("devices")
-        self.device_list.setAccessibleName("Thiết bị trong LAN và lịch sử ngoại tuyến")
-        self.device_list.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        self.device_list.setMinimumHeight(76)
-        devices.addWidget(self.device_list)
-        column.addLayout(devices, 1)
-        column.addWidget(self.details, 2)
-        return panel
+        self.older = ttk.Button(chat, text="Tải tin nhắn cũ", command=self.load_older)
+        self.history = ttk.Frame(chat)
+        self.history.pack(fill="both", expand=True)
+        self.transcript = tk.Text(self.history, bg=CHAT, fg=TEXT, relief="flat", wrap="word", state="disabled",
+                                  width=1, height=1,
+                                  padx=16, pady=12, highlightthickness=0, selectbackground=ACTIVE)
+        scrollbar = ttk.Scrollbar(self.history, command=self.transcript.yview, style="Chat.Vertical.TScrollbar")
 
-    def choose_device(self, item):
-        if peer_id := item.data(Qt.ItemDataRole.UserRole):
-            self.select(peer_id)
+        def update_scrollbar(first, last):
+            if float(first) == 0 and float(last) == 1:
+                scrollbar.pack_forget()
+            elif not scrollbar.winfo_manager():
+                scrollbar.pack(side="right", fill="y", before=self.transcript)
+            scrollbar.set(first, last)
 
-    def update_lists(self):
-        live = sorted(self.peers, key=lambda key: (self.peers[key]["status"] != "online", self.peers[key]["name"].casefold()))
-        offline = [key for key in self.conversations if key not in self.peers]
-        self.devices_empty.setVisible(not live)
-        items = [self.device_row(key) for key in live]
-        if offline:
-            items.append(("Lịch sử ngoại tuyến", "", ""))
-            items.extend(self.device_row(key) for key in offline)
-        device_list = self.device_list
-        current_items = [device_list.item(i) for i in range(device_list.count())]
-        if items != [(item.text(), item.data(Qt.ItemDataRole.UserRole), item.toolTip()) for item in current_items]:
-            device_list.clear()
-            for caption, peer_id, tooltip in items:
-                item = QListWidgetItem(caption)
-                item.setData(Qt.ItemDataRole.UserRole, peer_id)
-                item.setToolTip(tooltip)
-                item.setSizeHint(QSize(0, 48 if peer_id else 30))
-                if not peer_id:
-                    item.setFlags(Qt.ItemFlag.NoItemFlags)
-                device_list.addItem(item)
-        index = next((i for i, (_, key, _) in enumerate(items) if key and key == self.selected), -1)
-        device_list.setCurrentRow(index)
-        if not self.selected:
-            self.chat.empty.setText(
-                "Chọn một thiết bị ở cột bên trái." if items
-                else "Mở LANLink trên máy còn lại."
-            )
+        self.transcript.configure(yscrollcommand=update_scrollbar)
+        self.transcript.pack(side="left", fill="both", expand=True)
+        self.transcript.tag_configure("in", lmargin1=0, lmargin2=0, rmargin=48, spacing1=9)
+        self.transcript.tag_configure("out", justify="right", lmargin1=48, lmargin2=48, spacing1=9)
+        self.transcript.tag_configure("meta", foreground=MUTED, font=("Segoe UI", 9), spacing3=11)
 
-    def device_row(self, peer_id):
-        peer = self.get_peer(peer_id)
-        unread = self.conversations.get(peer_id, {}).get("unread", 0)
-        status = PRESENCE[peer["status"]]
-        if unread:
-            status += f" · {unread} chưa đọc"
-        return f'{peer["name"]}\n{status}', peer_id, f'{peer["name"]} · {peer["ip"]}:{peer["tcp_port"]}'
+        composer = ttk.Frame(chat, padding=(14, 11))
+        composer.pack(side="bottom", fill="x", before=self.history)
+        tk.Frame(chat, bg=LINE, height=1).pack(side="bottom", fill="x", before=self.history)
+        self.attach_button = ttk.Button(composer, text="Gửi tệp", command=self.send_file)
+        self.attach_button.pack(side="left")
+        self.send_button = ttk.Button(composer, text="Gửi", command=self.send_message)
+        self.send_button.pack(side="right")
+        self.composer = tk.Text(composer, height=2, width=1, wrap="word", bg=SURFACE, fg=TEXT,
+                                insertbackground=TEXT, relief="flat", padx=8, pady=5,
+                                highlightthickness=1, highlightbackground=LINE, highlightcolor=MUTED)
+        self.composer.pack(side="left", fill="x", expand=True, padx=8)
+        self.composer.bind("<Return>", self.send_on_enter)
+        self.composer.bind("<<Modified>>", self.on_composer_changed)
+        root.bind("<Control-o>", lambda event: self.send_file())
+        root.bind("<Control-k>", lambda event: self.devices.focus_set())
+        self.update_controls()
+        self.render_messages()
 
-    def get_peer(self, peer_id):
-        if peer_id in self.peers:
-            return self.peers[peer_id]
-        saved = self.conversations.get(peer_id)
-        return dict(saved, status="offline") if saved else None
+    @staticmethod
+    def rule(parent):
+        tk.Frame(parent, bg=LINE, height=1).pack(fill="x")
 
-    def select(self, peer_id):
-        if peer_id == self.selected:
+    def submit(self, action, *args, done=None, failed=None):
+        if self.closing:
             return
-        # Giữ bản nháp theo từng thiết bị khi chuyển cuộc trò chuyện.
-        if self.selected:
-            self.drafts[self.selected] = self.chat.composer.toPlainText()
-        self.selected = peer_id
-        self.chat.clear_history(bool(peer_id))
-        self.chat.composer.setPlainText(self.drafts.get(peer_id, ""))
-        self.details.select(peer_id)
-        self.update_lists()
-        self.update_selected()
-        if peer_id:
-            self.load_history(None)
-        if peer_id in self.peers and self.connections.get(peer_id) not in ("paused", "connected", "connecting"):
-            self.actions.run(self.service.connect, peer_id, peer_id=peer_id)
 
-    def update_selected(self):
-        peer = self.get_peer(self.selected)
-        state = self.connections.get(self.selected, "disconnected")
-        online = self.selected in self.peers
-        connected = state == "connected"
-        file_available = online and state != "paused"
-        text = f'{PRESENCE[peer["status"]]}  ·  {CONNECTION[state]}' if peer else "Chọn thiết bị để bắt đầu."
-        self.chat.set_conversation(
-            peer["name"] if peer else "Tin nhắn",
-            CONNECTION[state] if online or connected else PRESENCE["offline"] if peer else "",
-        )
-        self.chat.set_available(connected or file_available, file_available)
-        if self.selected in self.pending_send:
-            self.chat.send_button.setEnabled(False)
-        if peer:
-            self.details.avatar.setPixmap(avatar(peer["name"], peer["avatar"], 42, peer["status"]))
-        self.details.avatar.setVisible(bool(peer))
-        self.details.peer.setText(peer["name"] if peer else "Chưa chọn thiết bị")
-        self.details.diagnostics.setText(
-            f'{peer["ip"]}:{peer["tcp_port"]}\n{text}' if peer else "Địa chỉ và trạng thái TCP sẽ hiện tại đây.")
-        self.details.connect_button.setVisible(online or connected)
-        self.details.connect_button.setEnabled(state != "connecting")
-        self.details.connect_button.setText("Ngắt kết nối" if connected else "Kết nối")
-
-    def refresh_conversations(self):
-        self.actions.run(self.service.store.conversations, finished="conversations_loaded")
-
-    def load_older(self):
-        if self.chat.loaded_ids:
-            self.chat.older.setEnabled(False)
-            self.load_history(self.chat.loaded_ids[0])
-
-    def load_history(self, before):
-        self.actions.run(self.service.store.messages, self.selected, before, HISTORY_PAGE + 1,
-                         finished="history_loaded", peer_id=self.selected, before=before)
-
-    # Chỉ đánh dấu đã đọc khi cửa sổ đang hoạt động và người dùng ở gần cuối đoạn chat.
-    def mark_read(self):
-        peer_id = self.selected
-        if not self.isActiveWindow() or not peer_id or not self.chat.near_bottom() or not self.chat.loaded_ids:
-            return
-        through = self.chat.loaded_ids[-1]
-        if through <= self.read_through.get(peer_id, 0):
-            return
-        self.read_through[peer_id] = through
-        self.actions.run(self.service.store.mark_read, peer_id, through, finished="read_saved")
-
-    def toggle_details(self):
-        self.details.setVisible(self.chat.details_button.isChecked())
-
-    def toggle_connection(self):
-        peer_id = self.selected
-        connected = self.connections.get(peer_id) == "connected"
-        if connected or peer_id in self.peers:
-            action = self.service.leave if connected else self.service.connect
-            self.actions.run(action, peer_id, peer_id=peer_id)
-
-    def send_message(self):
-        if not self.chat.send_button.isEnabled() or self.selected in self.pending_send:
-            return
-        peer_id = self.selected
-        draft = self.chat.composer.toPlainText()
-        command = draft.strip()
-        if command.startswith("/"):
-            if command == "/help":
-                self.show_help()
+        def work():
+            try:
+                result = action(*args)
+            except LanError as exc:
+                self.events.emit("ui_error", error=exc.code, callback=failed)
+            except Exception:
+                logging.exception("LANLink action failed")
+                self.events.emit("ui_error", error="unexpected", callback=failed)
             else:
-                self.notice("Lệnh không hợp lệ. Dùng /help hoặc F1 để xem trợ giúp.")
-            return
-        self.pending_send.add(peer_id)
-        self.chat.send_button.setEnabled(False)
-        self.actions.run(self.service.send_message, peer_id, draft, finished="message_accepted", peer_id=peer_id, draft=draft)
+                if done is not None:
+                    self.events.emit("ui_result", callback=done, result=result)
 
-    def send_file(self):
-        if not self.chat.attach.isEnabled():
-            return
-        peer_id = self.selected
-        # Hộp thoại chọn một file; backend sẽ khởi chạy lượt truyền trong luồng nền.
-        path, _ = QFileDialog.getOpenFileName(
-            self, "Chọn tệp để gửi", options=QFileDialog.Option.DontUseNativeDialog
-        )
-        if path:
-            self.chat.details_button.setChecked(True)
-            self.toggle_details()
-            self.actions.run(self.service.send_file, peer_id, Path(path), peer_id=peer_id)
+        self.worker.submit(work)
 
-    def notice(self, message):
-        self.notice_label.setText(message)
-        self.notice_label.show()
-        self.notice_timer.start()
+    def poll_events(self):
+        # Chỉ luồng Tk đọc sự kiện và sửa widget.
+        for _ in range(100):
+            try:
+                kind, data = self.events.queue.get_nowait()
+            except Empty:
+                break
+            if kind == "shutdown_complete":
+                self.root.destroy()
+                return
+            if not self.closing:
+                self.handle_event(kind, data)
+        self.root.after(25, self.poll_events)
 
-    def show_help(self):
-        QMessageBox.information(self, "Trợ giúp LANLink",
-            "Chọn thiết bị để kết nối TCP. Enter gửi tin, Shift+Enter xuống dòng.\n"
-            "Ctrl+K chuyển đến danh sách thiết bị, Ctrl+O đính kèm tệp, F1 hoặc /help mở trợ giúp.\n"
-            "Mở Tệp và kết nối để xem lượt truyền hoặc ngắt kết nối.")
-
-    def request_settings(self):
-        self.actions.run(self.service.network, finished="settings_network")
-
-    def open_settings(self, network):
-        dialog = SettingsDialog(self.profile, network, self.parameters, self)
-        if dialog.exec() != QDialog.DialogCode.Accepted:
-            return
-        profile, parameters = dialog.result_values
-        changed = parameters != self.parameters or profile["interface"] != self.profile["interface"]
-        self.save_parameters(parameters)
-        self.parameters = parameters
-        self.actions.run(self.service.update, profile)
-        if changed:
-            self.notice("Đã lưu cấu hình. Khởi động lại LANLink để áp dụng thay đổi mạng và tệp.")
-
-    @Slot(str, object)
-    # Nhận sự kiện trên luồng giao diện rồi cập nhật widget tương ứng.
-    def on_event(self, kind, data):
-        if kind == "shutdown_complete":
-            self.ready_to_close = True
-            self.close()
-            return
-        if self.actions.closing:
-            return
-        if kind.startswith("peer_"):
-            self.on_presence(kind, data["peer"])
+    def handle_event(self, kind, data):
+        if kind == "ui_result":
+            data["callback"](data["result"])
+        elif kind in ("ui_error", "network_error", "action_error"):
+            if data.get("callback"):
+                data["callback"]()
+            self.show_error(data["error"])
         elif kind == "network_changed":
-            self.network = data["network"]
-            ip = self.network["ip"]
-            self.network_label.setText(ip or "Mạng chưa sẵn sàng")
-            self.network_label.setToolTip(
-                f'TCP {self.network["tcp_port"]} · UDP {self.network["udp_port"]}' if ip else ""
-            )
-            if self.network["error"]:
-                self.notice(error_text(self.network["error"]))
-        elif kind == "connection_changed":
-            self.on_connection(data)
+            network = data["network"]
+            if network["running"]:
+                self.network_label.configure(text=f'{network["ip"]} · TCP {network["tcp_port"]} / UDP {network["udp_port"]}')
+            else:
+                self.network_label.configure(text="Mạng chưa sẵn sàng")
+            if network["error"]:
+                self.show_error(network["error"])
         elif kind == "profile_updated":
             self.profile = data["profile"]
             self.show_profile()
+        elif kind.startswith("peer_"):
+            peer = data["peer"]
+            key = peer["peer_id"]
+            if kind == "peer_offline":
+                self.peers.pop(key, None)
+                if key == self.selected:
+                    self.conversations.setdefault(key, peer)
+            else:
+                self.peers[key] = peer
+            self.render_devices()
+            self.update_controls()
+        elif kind == "connection_changed":
+            key, state = data["peer_id"], data["state"]
+            previous = self.connections.get(key)
+            self.connections[key] = state
+            if key == self.selected:
+                if data["error"] == "peer_offline" or (previous == "connected" and state == "disconnected"):
+                    self.select("")
+                    self.notice.configure(text="Kết nối đã đóng. Chọn thiết bị để tiếp tục.")
+                if data["error"]:
+                    self.show_error(data["error"])
+                self.update_controls()
         elif kind in ("message_received", "message_updated"):
             self.display_message(data["message"])
-            if kind == "message_received" and self.profile["notifications"]:
-                peer_id = data["message"]["peer_id"]
-                peer = self.get_peer(peer_id)
-                if peer and peer_id != self.selected:
-                    self.notice(f'Tin nhắn mới từ {peer["name"]}.')
-        # Bỏ qua lịch sử trả về muộn nếu người dùng đã chuyển sang cuộc trò chuyện khác.
-        elif kind == "history_loaded" and data["peer_id"] == self.selected:
-            messages = [item for item in data["result"][-HISTORY_PAGE:] if item["seq"] not in self.chat.bubbles]
-            self.chat.older.setEnabled(True)
-            self.chat.older.setVisible(len(data["result"]) > HISTORY_PAGE)
-            if data["before"] is None:
-                for message in messages:
-                    self.chat.show_message(message)
-                QTimer.singleShot(0, self.mark_read)
-            elif data["before"] in self.chat.bubbles:
-                self.chat.show_older(messages)
-        elif kind == "message_accepted":
-            self.on_message_accepted(data)
-        elif kind == "conversations_loaded":
-            self.conversations = {item["peer_id"]: item for item in data["result"]}
-            self.update_lists()
-            self.update_selected()
-        elif kind == "read_saved":
-            self.summary_timer.start()
+            self.schedule_refresh()
         elif kind == "transfer_updated":
-            self.details.update_transfer(data["transfer"])
-            if data["transfer"]["state"] == "failed":
-                self.notice(error_text(data["transfer"]["error"]))
-            elif data["transfer"]["state"] == "completed" and data["transfer"]["direction"] == "in":
-                self.notice(f'Đã nhận tệp {data["transfer"]["filename"]}.')
-            self.summary_timer.start()
-        # Giữ bản ghi đã được cập nhật trực tiếp nếu lịch sử tải về sau.
-        elif kind == "transfers_loaded":
-            for transfer in reversed(data["result"]):
-                if transfer["transfer_id"] not in self.details.records:
-                    self.details.update_transfer(transfer)
-        elif kind == "settings_network":
-            self.open_settings(data["result"])
-        elif kind in ("action_error", "network_error"):
-            if "before" in data and data["peer_id"] == self.selected:
-                self.chat.older.setEnabled(True)
-            if "draft" in data:
-                self.pending_send.discard(data["peer_id"])
-                self.update_selected()
-            self.notice(error_text(data["error"]))
+            transfer = data["transfer"]
+            self.transfers[transfer["transfer_id"]] = transfer
+            self.render_files()
+            if transfer["error"]:
+                self.show_error(transfer["error"])
+            elif transfer["state"] == "completed" and transfer["direction"] == "in":
+                self.notice.configure(text=f'Đã nhận {transfer["filename"]}. Mở mục Tệp để xem.')
 
-    def on_presence(self, kind, peer):
-        peer_id = peer["peer_id"]
-        if kind == "peer_offline":
-            self.peers.pop(peer_id, None)
-            if peer_id == self.selected and peer_id not in self.conversations:
-                self.conversations[peer_id] = dict(peer, unread=0, last_text=None)
-        else:
-            self.peers[peer_id] = peer
-        self.update_lists()
-        self.update_selected()
-        self.summary_timer.start()
-        if self.profile["notifications"] and kind != "peer_updated":
-            status = PRESENCE[peer["status"]]
-            if kind == "peer_offline" and self.connections.get(peer_id) == "connected":
-                status = "Mất tín hiệu UDP, phiên chat TCP vẫn mở"
-            self.notice(f'{peer["name"]} · {status}')
+    def show_error(self, code):
+        self.notice.configure(text=ERRORS.get(code, ERRORS["unexpected"]))
 
-    def on_connection(self, data):
-        peer_id, state = data["peer_id"], data["state"]
-        previous = self.connections.get(peer_id)
-        self.connections[peer_id] = state
-        if peer_id == self.selected:
-            error = data["error"]
-            if error == "peer_offline":
-                self.select("")
-                self.notice(error_text(error))
-                return
-            if state == "disconnected" and previous == "connected":
-                self.select("")
-                self.notice("Thiết bị đã đóng phiên TCP. Chọn một thiết bị để tiếp tục.")
-                return
-            self.update_selected()
-            if state == "paused":
-                self.chat.details_button.setChecked(True)
-                self.toggle_details()
-            elif error:
-                self.notice(error_text(error))
+    def show_profile(self):
+        self.local_status.configure(text=f'{self.profile["name"]} · {PRESENCE[self.profile["status"]]}')
+        self.local_status.bind("<Button-1>", self.toggle_status)
+        self.local_status.configure(cursor="hand2")
+
+    def toggle_status(self, event=None):
+        status = "away" if self.profile["status"] == "online" else "online"
+        self.submit(self.service.update, {"status": status})
+
+    def rename(self):
+        name = simpledialog.askstring("Đổi tên", "Tên hiển thị", initialvalue=self.profile["name"], parent=self.root)
+        if name is None:
+            return
+        name = name.strip()
+        if not name or len(name) > 40 or not name.isprintable():
+            self.notice.configure(text="Tên phải có từ 1 đến 40 ký tự hiển thị.")
+            return
+        self.submit(self.service.update, {"name": name})
+
+    def render_devices(self):
+        keys = sorted(self.peers, key=lambda key: self.peers[key]["name"].casefold())
+        keys.extend(key for key in self.conversations if key not in self.peers)
+        for key in self.devices.get_children():
+            if key not in keys:
+                self.devices.delete(key)
+        for index, key in enumerate(keys):
+            peer = self.peers[key] if key in self.peers else self.conversations[key]
+            status = PRESENCE[peer["status"]] if key in self.peers else PRESENCE["offline"]
+            unread = self.conversations.get(key, {}).get("unread", 0)
+            if unread:
+                status += f" · {unread}"
+            values = (peer["name"], status)
+            if self.devices.exists(key):
+                self.devices.item(key, values=values)
+                self.devices.move(key, "", index)
+            else:
+                self.devices.insert("", index, iid=key, values=values)
+        self.device_hint.configure(text="" if self.peers else "Chưa thấy thiết bị nào.")
+
+    def choose_device(self, event=None):
+        rows = self.devices.selection()
+        if rows:
+            self.select(rows[0])
+
+    def select(self, key):
+        if key == self.selected:
+            return
+        if self.selected:
+            self.drafts[self.selected] = self.composer.get("1.0", "end-1c")
+        if not key:
+            self.devices.selection_remove(*self.devices.selection())
+        self.selected = key
+        self.messages.clear()
+        self.history_request = None
+        self.older.pack_forget()
+        self.replace_draft(self.drafts.get(key, ""))
+        self.render_messages()
+        self.render_files()
+        self.update_controls()
+        if key:
+            self.read_history()
+        if key in self.peers and self.connections.get(key) not in ("paused", "connected", "connecting"):
+            self.submit(self.service.connect, key)
+
+    def update_controls(self):
+        key = self.selected
+        peer = self.peers.get(key) or self.conversations.get(key)
+        state = self.connections.get(key, "disconnected")
+        online = key in self.peers
+        connected = state == "connected"
+        chat_available = connected or (online and state != "paused")
+        self.title.configure(text=peer["name"] if peer else "Tin nhắn")
+        status = CONNECTION[state] if online or connected else PRESENCE["offline"]
+        self.connection.configure(text=status if peer else "Chọn thiết bị ở bên trái")
+        self.composer.configure(state="normal" if chat_available else "disabled")
+        self.attach_button.configure(state="normal" if online and state != "paused" else "disabled")
+        self.connection_button.configure(text="Ngắt kết nối" if connected else "Kết nối",
+                                         state="normal" if (online or connected) and state != "connecting" else "disabled")
+        self.on_composer_changed()
+
+    def replace_draft(self, text):
+        state = self.composer.cget("state")
+        self.composer.configure(state="normal")
+        self.composer.delete("1.0", "end")
+        self.composer.insert("1.0", text)
+        self.composer.configure(state=state)
+
+    def on_composer_changed(self, event=None):
+        self.composer.edit_modified(False)
+        can_send = (self.composer.cget("state") == "normal" and self.selected not in self.pending
+                    and bool(self.composer.get("1.0", "end-1c").strip()))
+        self.send_button.configure(state="normal" if can_send else "disabled")
+
+    def send_on_enter(self, event):
+        if event.state & 1:  # Shift+Enter thêm dòng trong ô soạn.
+            return None
+        self.send_message()
+        return "break"
+
+    def send_message(self):
+        if self.send_button.instate(["disabled"]):
+            return
+        key = self.selected
+        draft = self.composer.get("1.0", "end-1c")
+        self.pending.add(key)
+        self.on_composer_changed()
+
+        def release():
+            self.pending.discard(key)
+            self.on_composer_changed()
+
+        def accepted(message):
+            if key == self.selected and self.composer.get("1.0", "end-1c") == draft:
+                self.replace_draft("")
+            elif key != self.selected and self.drafts.get(key) == draft:
+                self.drafts.pop(key, None)
+            if message["seq"] not in self.messages:
+                self.display_message(message)
+            release()
+
+        self.submit(self.service.send_message, key, draft, done=accepted, failed=release)
 
     def display_message(self, message):
         if message["peer_id"] == self.selected:
-            self.chat.show_message(message)
-            QTimer.singleShot(0, self.mark_read)
-        self.summary_timer.start()
+            new_outgoing = message["direction"] == "out" and message["seq"] not in self.messages
+            follow = new_outgoing or self.transcript.yview()[1] >= 0.98
+            self.messages[message["seq"]] = message
+            self.render_messages(follow=follow)
+            if follow and message["direction"] == "in":
+                self.mark_read()
 
-    def on_message_accepted(self, data):
-        peer_id = data["peer_id"]
-        self.pending_send.discard(peer_id)
-        # Chỉ xóa đúng bản nháp đã gửi để giữ phần người dùng nhập thêm trong lúc chờ.
-        if peer_id == self.selected and self.chat.composer.toPlainText() == data["draft"]:
-            self.chat.composer.clear()
-        elif peer_id != self.selected and self.drafts.get(peer_id) == data["draft"]:
-            self.drafts.pop(peer_id, None)
-        message = data["result"]
-        if peer_id != self.selected or message["seq"] not in self.chat.bubbles:
-            self.display_message(message)
-        self.update_selected()
+    def render_messages(self, *, follow=True):
+        position = self.transcript.yview()[0]
+        self.transcript.configure(state="normal")
+        self.transcript.delete("1.0", "end")
+        if not self.messages:
+            text = "Chưa có tin nhắn." if self.selected else "Mở LANLink trên máy còn lại, rồi chọn thiết bị ở bên trái."
+            self.transcript.insert("end", text, "meta")
+        for seq in sorted(self.messages):
+            message = self.messages[seq]
+            tag = message["direction"]
+            stamp = datetime.fromisoformat(message["timestamp"]).astimezone().strftime("%H:%M")
+            status = {"sending": "Đang gửi", "sent": "Đã xác nhận", "failed": "Gửi thất bại"}.get(message["state"])
+            parts = [stamp]
+            if status:
+                parts.append(status)
+            if message["error"]:
+                parts.append(ERRORS.get(message["error"], ERRORS["unexpected"]))
+            self.transcript.insert("end", message["text"] + "\n", tag)
+            self.transcript.insert("end", " · ".join(parts) + "\n", (tag, "meta"))
+        self.transcript.configure(state="disabled")
+        if follow:
+            self.transcript.see("end")
+        else:
+            self.transcript.yview_moveto(position)
 
-    def changeEvent(self, event):
-        super().changeEvent(event)
-        if hasattr(self, "chat") and self.isActiveWindow():
-            QTimer.singleShot(0, self.mark_read)
+    def load_older(self):
+        if self.messages:
+            self.read_history(min(self.messages))
 
-    def closeEvent(self, event):
-        if self.ready_to_close:
-            event.accept()
+    def read_history(self, before=None):
+        if self.history_request is not None:
             return
-        # Giữ cửa sổ mở đến khi backend đóng kết nối và báo shutdown_complete.
-        event.ignore()
-        self.setEnabled(False)
-        self.network_label.setText("Đang đóng các kết nối…")
-        self.actions.stop(self.service.close)
+        key = self.selected
+        request = self.history_request = object()
+        self.older.state(["disabled"])
 
+        def failed():
+            if self.history_request is request:
+                self.history_request = None
+                if before is not None:
+                    self.older.state(["!disabled"])
+
+        def loaded(rows):
+            if self.history_request is not request:
+                return
+            self.history_request = None
+            for row in rows[-PAGE:]:
+                self.messages.setdefault(row["seq"], row)
+            if len(rows) > PAGE:
+                self.older.pack(anchor="center", pady=(5, 0), before=self.history)
+                self.older.state(["!disabled"])
+            else:
+                self.older.pack_forget()
+            self.render_messages(follow=before is None)
+            if before is None:
+                self.mark_read()
+
+        self.submit(self.service.store.messages, key, before, PAGE + 1, done=loaded, failed=failed)
+
+    def mark_read(self):
+        if self.messages:
+            newest = max(self.messages)
+            if newest > self.read_through.get(self.selected, 0):
+                self.read_through[self.selected] = newest
+                self.submit(self.service.store.mark_read, self.selected, newest,
+                            done=lambda result: self.schedule_refresh())
+
+    def schedule_refresh(self):
+        if self.refresh_job is None:
+            self.refresh_job = self.root.after(80, self.refresh_conversations)
+
+    def refresh_conversations(self):
+        self.refresh_job = None
+
+        def loaded(rows):
+            self.conversations = {row["peer_id"]: row for row in rows}
+            self.render_devices()
+
+        self.submit(self.service.store.conversations, done=loaded)
+
+    def toggle_connection(self):
+        key = self.selected
+        action = self.service.leave if self.connections.get(key) == "connected" else self.service.connect
+        self.submit(action, key)
+
+    def toggle_files(self, show=None):
+        if show is None:
+            show = not self.file_panel.winfo_manager()
+        if show:
+            self.file_panel.pack(side="bottom", fill="x", pady=(12, 0), before=self.devices)
+            self.files_button.configure(text="Ẩn tệp")
+        else:
+            self.file_panel.pack_forget()
+            self.files_button.configure(text="Tệp")
+
+    def send_file(self):
+        if self.attach_button.instate(["disabled"]):
+            return
+        filename = filedialog.askopenfilename(parent=self.root, title="Chọn tệp để gửi")
+        if filename:
+            self.toggle_files(True)
+            self.submit(self.service.send_file, self.selected, Path(filename))
+
+    def load_transfers(self, rows):
+        for row in rows:
+            self.transfers.setdefault(row["transfer_id"], row)
+        self.render_files()
+
+    def render_files(self):
+        keys = [key for key, row in self.transfers.items() if not self.selected or row["peer_id"] == self.selected]
+        for key in self.files.get_children():
+            if key not in keys:
+                self.files.delete(key)
+        for key in keys:
+            row = self.transfers[key]
+            progress = percent(row["size"], row["transferred"], row["state"])
+            direction = "Gửi" if row["direction"] == "out" else "Nhận"
+            status = f"{progress}%" if row["state"] in ("transferring", "completed") else TRANSFER[row["state"]]
+            values = (f'{direction} · {row["filename"]}', status)
+            if self.files.exists(key):
+                self.files.item(key, values=values)
+            else:
+                self.files.insert("", "end", iid=key, values=values)
+
+    def open_file(self, event=None):
+        rows = self.files.selection()
+        if not rows:
+            return
+        name = self.transfers[rows[0]]["saved_name"]
+        if not name:
+            self.notice.configure(text="Chọn một tệp đã nhận hoàn tất.")
+            return
+        folder = self.service.config.downloads
+        path = folder / name
+        if path.parent != folder or path.is_symlink() or not path.is_file():
+            self.notice.configure(text="Tệp đã nhận không còn trong thư mục tải xuống.")
+            return
+        try:
+            os.startfile(path)
+        except OSError:
+            self.notice.configure(text="Không mở được tệp trên máy này.")
+
+    def close(self):
+        if self.closing:
+            return
+        self.closing = True
+        if self.refresh_job is not None:
+            self.root.after_cancel(self.refresh_job)
+            self.refresh_job = None
+        self.notice.configure(text="Đang đóng các kết nối…")
+
+        def finish():
+            try:
+                self.worker.shutdown(cancel_futures=True)
+                self.service.close()
+            except Exception:
+                logging.exception("LANLink shutdown failed")
+            finally:
+                self.events.emit("shutdown_complete")
+
+        Thread(target=finish, name="lanlink-shutdown").start()

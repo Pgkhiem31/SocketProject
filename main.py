@@ -6,15 +6,12 @@ import sys
 from ipaddress import IPv4Address
 from pathlib import Path
 
-from PySide6.QtCore import QSettings
-from PySide6.QtWidgets import QApplication, QDialog, QMessageBox
+import tkinter as tk
+from tkinter import messagebox, simpledialog
 
 from backend.app_config import Config
-from frontend.appearance import apply_dark_theme
-from frontend.main_window import MainWindow
-from frontend.settings_dialog import SettingsDialog
-from frontend.signals import NetworkSignals
 from backend.lan_service import LanLink
+from frontend.main_window import MainWindow, NetworkEvents
 
 ROOT = Path(__file__).resolve().parent
 MIB = 1024 * 1024
@@ -63,81 +60,54 @@ def launch_options():
     return parser.parse_args()
 
 
-# Tham số dòng lệnh được ưu tiên hơn thiết lập đã lưu và giá trị mặc định.
-def read_parameters(settings, options):
-    values = {
-        "tcp_port": options.tcp_port or settings.value("tcp_port", 5000, type=int),
-        "udp_port": options.udp_port or settings.value("udp_port", 9999, type=int),
-        "broadcast": str(options.broadcast or settings.value("broadcast", "", type=str)),
-        "downloads": str(options.downloads or settings.value("downloads", str(ROOT / "downloads"), type=str)),
-        "file_limit_mib": options.file_limit_mib or settings.value("file_limit_mib", 512, type=int),
-    }
-    values["downloads"] = str(Path(values["downloads"]).expanduser().absolute())
-    return values
-
-
-# Đổi giới hạn MiB sang byte và gom cấu hình cho một phiên LANLink.
-def make_service(options, parameters, directory, signals):
-    config = Config(
-        directory, Path(parameters["downloads"]),
-        tcp_port=parameters["tcp_port"], udp_port=parameters["udp_port"],
-        interface=str(options.interface) if options.interface else None,
-        broadcast=parameters["broadcast"] or None,
-        file_limit=parameters["file_limit_mib"] * MIB, name=options.name,
-        targets=tuple(options.discovery_target),
-    )
-    return LanLink(config, signals)
-
-
 def main():
-    # Dùng UTF-8 để giữ tiếng Việt khi đầu ra console trên Windows bị chuyển hướng.
+    # Giữ tiếng Việt khi đầu ra console được chuyển hướng trên Windows.
     for output in (sys.stdout, sys.stderr):
         if hasattr(output, "reconfigure"):
             output.reconfigure(encoding="utf-8", errors="backslashreplace")
     options = launch_options()
-    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s · %(message)s")
-    app = QApplication([])
-    app.setApplicationName("LANLink Desktop")
-    app.setStyle("Fusion")
-    apply_dark_theme()
-    directory = (options.data_dir or ROOT / ".lanlink" / str(options.tcp_port or "default")).expanduser().absolute()
-    settings = QSettings(str(directory / "desktop.ini"), QSettings.Format.IniFormat)
-    signals = NetworkSignals()
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+    config = Config(
+        (options.data_dir or ROOT / ".lanlink" / str(options.tcp_port or "default")).expanduser().absolute(),
+        (options.downloads or ROOT / "downloads").expanduser().absolute(),
+        tcp_port=options.tcp_port or 5000,
+        udp_port=options.udp_port or 9999,
+        interface=str(options.interface) if options.interface else None,
+        broadcast=str(options.broadcast) if options.broadcast else None,
+        file_limit=(options.file_limit_mib or 512) * MIB,
+        name=options.name,
+        targets=tuple(options.discovery_target),
+    )
+    root = tk.Tk()
+    root.withdraw()
+    events = NetworkEvents()
     service = None
-
-    def save_parameters(parameters):
-        for key, value in parameters.items():
-            settings.setValue(key, value)
-        settings.sync()
-
     try:
-        parameters = read_parameters(settings, options)
-        service = make_service(options, parameters, directory, signals)
-        profile = service.profile()
-        # Mở thiết lập lần đầu nếu chưa có tên; tạo lại dịch vụ với cấu hình vừa lưu.
-        if not profile["name"]:
-            dialog = SettingsDialog(profile, service.network(), parameters, first_run=True)
-            if dialog.exec() != QDialog.DialogCode.Accepted:
+        service = LanLink(config, events)
+        while not service.profile()["name"]:
+            name = simpledialog.askstring("Thiết lập LANLink", "Tên hiển thị trên mạng LAN", parent=root)
+            if name is None:
                 service.close()
+                root.destroy()
                 return 0
-            profile, parameters = dialog.result_values
-            save_parameters(parameters)
-            service.close()
-            service = None
-            service = make_service(options, parameters, directory, signals)
-            service.update(profile)
-        window = MainWindow(service, signals, parameters, save_parameters)
-        window.show()
+            try:
+                name = display_name(name)
+            except argparse.ArgumentTypeError as exc:
+                messagebox.showwarning("Tên chưa hợp lệ", str(exc), parent=root)
+            else:
+                service.update({"name": name})
+        MainWindow(root, service, events)
     except Exception as exc:
-        logging.exception("Cannot start LANLink")
+        logging.exception("Không thể mở LANLink")
         if service is not None:
             service.close()
-        QMessageBox.critical(None, "LANLink", f"Không thể mở LANLink.\n{exc}")
+        messagebox.showerror("LANLink", f"Không thể mở ứng dụng.\n{exc}", parent=root)
+        root.destroy()
         return 1
-    # Chạy vòng lặp sự kiện Qt cho đến khi ứng dụng thoát.
-    return app.exec()
+    root.deiconify()
+    root.mainloop()
+    return 0
 
 
 if __name__ == "__main__":
     raise SystemExit(main())
-
